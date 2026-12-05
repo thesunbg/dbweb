@@ -50,18 +50,12 @@ export async function runMongoShell(
   }
   result = await result;
 
-  // Auto-resolve cursor at top level. The caller didn't write `.toArray()`
-  // so we resolve it here, applying default limit if they didn't ask.
-  // When `defaultLimit` is null we deliberately skip the auto-`.limit()` —
-  // passing a sentinel like `Number.MAX_SAFE_INTEGER` instead breaks the
-  // legacy mongodb@3.7 driver, which sends the limit as int32 and silently
-  // truncates huge values down to a few hundred docs.
-  if (isCursorProxy(result)) {
-    if (!result.__userLimited && defaultLimit != null) {
-      result.__cursor.limit(defaultLimit);
-    }
-    return result.__cursor.toArray();
-  }
+  // Belt and braces: a cursor that reaches here unresolved still goes through
+  // the proxy's own toArray(), which is where the default limit is applied.
+  // In practice `await` above has already resolved it — CursorProxy is a
+  // thenable, so the async IIFE adopts it. That is exactly why the limit
+  // cannot live here; see wrapCursor.
+  if (isCursorProxy(result)) return result.toArray();
   return result;
 }
 
@@ -88,30 +82,60 @@ function isCursorProxy(v: unknown): v is CursorProxy {
   return !!v && typeof v === "object" && "__cursor" in (v as object);
 }
 
-function wrapCursor(cursor: CursorProxy["__cursor"], userLimited = false): CursorProxy {
+/**
+ * Every way of draining the cursor has to go through one place, because
+ * CursorProxy is a *thenable*: `(async () => db.x.find())()` adopts it and
+ * calls `.then()`, so a `db.x.find()` with no `.toArray()` never comes back
+ * to the caller as a cursor at all. Applying the default limit only at the
+ * top level therefore never fired, and the workbench pulled whole
+ * collections — unnoticeable on a small one, four minutes and a dropped
+ * connection on a 4 GB one.
+ *
+ * `defaultLimit = null` means the caller (the export path) really does want
+ * every document. A sentinel like Number.MAX_SAFE_INTEGER is not a
+ * substitute: the legacy mongodb@3.7 driver sends the limit as int32 and
+ * silently truncates it to a few hundred docs.
+ */
+function wrapCursor(
+  cursor: CursorProxy["__cursor"],
+  defaultLimit: number | null,
+  userLimited = false,
+): CursorProxy {
+  const resolve = async (): Promise<unknown[]> => {
+    if (userLimited || defaultLimit == null) return cursor.toArray();
+    // Aggregation cursors have no .limit() on the modern driver (it is a
+    // pipeline stage there), so cap client-side for those rather than throw.
+    if (typeof cursor.limit === "function") {
+      cursor.limit(defaultLimit);
+      return cursor.toArray();
+    }
+    const docs = await cursor.toArray();
+    return docs.length > defaultLimit ? docs.slice(0, defaultLimit) : docs;
+  };
+
   const proxy: CursorProxy = {
     __cursor: cursor,
     __userLimited: userLimited,
     sort: (s) => {
       cursor.sort(s);
-      return wrapCursor(cursor, userLimited);
+      return wrapCursor(cursor, defaultLimit, userLimited);
     },
     limit: (n) => {
       cursor.limit(n);
-      return wrapCursor(cursor, true);
+      return wrapCursor(cursor, defaultLimit, true);
     },
     skip: (n) => {
       cursor.skip(n);
-      return wrapCursor(cursor, userLimited);
+      return wrapCursor(cursor, defaultLimit, userLimited);
     },
     project: (p) => {
       cursor.project(p);
-      return wrapCursor(cursor, userLimited);
+      return wrapCursor(cursor, defaultLimit, userLimited);
     },
-    toArray: () => cursor.toArray(),
+    toArray: () => resolve(),
     count: () => cursor.count(),
     then: (onFulfilled, onRejected) =>
-      cursor.toArray().then(onFulfilled as (v: unknown[]) => unknown, onRejected) as Promise<never>,
+      resolve().then(onFulfilled as (v: unknown[]) => unknown, onRejected) as Promise<never>,
   };
   return proxy;
 }
@@ -128,6 +152,7 @@ function wrapCollection(coll: Collection, defaultLimit: number | null) {
           (q as Record<string, unknown>) ?? {},
           p ? ({ projection: p } as Record<string, unknown>) : undefined,
         ),
+        defaultLimit,
       ),
     findOne: (q?: unknown, p?: unknown) =>
       coll.findOne(
@@ -155,7 +180,7 @@ function wrapCollection(coll: Collection, defaultLimit: number | null) {
     countDocuments: (q?: unknown) => coll.countDocuments((q as object) ?? {}),
     distinct: (field: string, q?: unknown) => coll.distinct(field, (q as object) ?? {}),
     aggregate: (pipeline: unknown, opts?: unknown) =>
-      wrapCursor(coll.aggregate(pipeline as object[], (opts as object) ?? {})),
+      wrapCursor(coll.aggregate(pipeline as object[], (opts as object) ?? {}), defaultLimit),
     createIndex: (spec: unknown, opts?: unknown) =>
       coll.createIndex(spec as Record<string, 1 | -1>, (opts as object) ?? {}),
     dropIndex: (name: unknown) => coll.dropIndex(name as string),
@@ -172,7 +197,6 @@ function wrapCollection(coll: Collection, defaultLimit: number | null) {
       return cmdHost.command({ collStats: coll.collectionName });
     },
   };
-  void defaultLimit;
 }
 
 function createDbProxy(db: Db, defaultLimit: number | null) {
