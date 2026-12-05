@@ -15,13 +15,19 @@ interface Props {
   /** False while the connection ping is failing — the tree stays quiet
    *  instead of stacking its own error on top of the banner. */
   enabled?: boolean;
+  /** Backups shell out to pg_dump and write to the server's own disk, so a
+   *  hosting platform hides them. Matches the Tools menu in `Workbench`. */
+  allowBackups?: boolean;
 }
 
 export type TreeAction =
   | { type: "browse"; database: string; table: string }
   | { type: "set-statement"; statement: string; title?: string }
   | { type: "run-statement"; statement: string; title?: string }
-  | { type: "export"; database: string; table: string; format: "json" | "csv" | "xlsx" };
+  | { type: "export"; database: string; table: string; format: "json" | "csv" | "xlsx" }
+  /** Opens the multi-table picker. No `table` means "tick the whole database". */
+  | { type: "export-bundle"; database: string; table?: string }
+  | { type: "backup"; database: string };
 
 /**
  * Schema tree:
@@ -34,7 +40,7 @@ export type TreeAction =
  *   │  └ collection ▸ Indexes/Stats  ← Mongo
  *   └ …
  */
-export function DbTree({ connection, database, setDatabase, onAction, enabled = true }: Props) {
+export function DbTree({ connection, database, setDatabase, onAction, enabled = true, allowBackups = true }: Props) {
   const qc = useQueryClient();
   const [expandedDbs, setExpandedDbs] = useState<Set<string>>(() => new Set(database ? [database] : []));
   const [expandedItems, setExpandedItems] = useState<Set<string>>(new Set());
@@ -42,6 +48,7 @@ export function DbTree({ connection, database, setDatabase, onAction, enabled = 
   const [filter, setFilter] = useState("");
   const [menu, setMenu] = useState<
     | { x: number; y: number; target: "host" }
+    | { x: number; y: number; target: "db"; database: string }
     | { x: number; y: number; target: "item"; database: string; item: string; kind: string }
     | null
   >(null);
@@ -141,6 +148,10 @@ export function DbTree({ connection, database, setDatabase, onAction, enabled = 
                     active={database === d.name}
                     onToggle={() => toggleDb(d.name)}
                     onActivate={() => toggleDb(d.name)}
+                    onContext={(e) => {
+                      e.preventDefault();
+                      setMenu({ x: e.clientX, y: e.clientY, target: "db", database: d.name });
+                    }}
                   />
                   {expanded && (
                     <ItemList
@@ -167,6 +178,9 @@ export function DbTree({ connection, database, setDatabase, onAction, enabled = 
           onClose={() => setMenu(null)}
           items={hostMenuItems(connection.kind, refresh, onAction)}
         />
+      )}
+      {menu?.target === "db" && (
+        <GridMenu x={menu.x} y={menu.y} onClose={() => setMenu(null)} items={dbMenuItems(connection.kind, menu.database, onAction, allowBackups)} />
       )}
       {menu?.target === "item" && (
         <GridMenu x={menu.x} y={menu.y} onClose={() => setMenu(null)} items={itemMenuItems(connection.kind, menu.database, menu.item, onAction)} />
@@ -312,6 +326,29 @@ function hostMenuItems(kind: ConnectionConfig["kind"], refresh: () => void, onAc
   return [...base, run("Server Version", version), ...extra];
 }
 
+/**
+ * Database-level actions. This is where "export the whole thing" lives — the
+ * Tools menu can do it too, but nobody looks there for it: they right-click
+ * the database. Key-value stores have no tables to dump, so they only get the
+ * name.
+ */
+function dbMenuItems(kind: ConnectionConfig["kind"], database: string, onAction: (a: TreeAction) => void, allowBackups: boolean): MenuItem[] {
+  const items: MenuItem[] = [];
+  if (kind !== "redis" && kind !== "dragonfly") {
+    items.push({
+      label: "Export whole database…",
+      onPick: () => onAction({ type: "export-bundle", database }),
+    });
+  }
+  // pg_dump / mysqldump / mongodump are the only engines Backups wraps.
+  if (allowBackups && (kind === "postgres" || kind === "mysql" || kind === "mongodb")) {
+    items.push({ label: "Back up database…", onPick: () => onAction({ type: "backup", database }) });
+  }
+  if (items.length > 0) items.push({ sep: true });
+  items.push({ label: "Copy name", onPick: () => void copyText(database) });
+  return items;
+}
+
 function itemMenuItems(kind: ConnectionConfig["kind"], database: string, name: string, onAction: (a: TreeAction) => void): MenuItem[] {
   const run = (label: string, statement: string, danger = false): MenuItem => ({ label, danger, onPick: () => onAction({ type: "run-statement", statement, title: `${name} · ${label}` }) });
   const set = (label: string, statement: string, danger = false): MenuItem => ({ label, danger, onPick: () => onAction({ type: "set-statement", statement, title: `${name} · ${label}` }) });
@@ -319,6 +356,11 @@ function itemMenuItems(kind: ConnectionConfig["kind"], database: string, name: s
     label: `Export → ${format === "xlsx" ? "Excel (.xlsx)" : format.toUpperCase()}`,
     onPick: () => onAction({ type: "export", database, table: name, format }),
   });
+  /** Opens the multi-table picker with this object already ticked. */
+  const expMany: MenuItem = {
+    label: "Export tables…",
+    onPick: () => onAction({ type: "export-bundle", database, table: name }),
+  };
 
   if (kind === "mongodb") {
     return [
@@ -334,6 +376,7 @@ function itemMenuItems(kind: ConnectionConfig["kind"], database: string, name: s
       exp("json"),
       exp("csv"),
       exp("xlsx"),
+      expMany,
       { sep: true },
       { label: "Copy name", onPick: () => void copyText(name) },
       set("Rename Collection…", `db.${name}.rename("new_name")`),
@@ -355,6 +398,7 @@ function itemMenuItems(kind: ConnectionConfig["kind"], database: string, name: s
     exp("json"),
     exp("csv"),
     exp("xlsx"),
+    expMany,
     { sep: true },
     { label: "Copy quoted name", onPick: () => void copyText(quoteQualified(kind, name)) },
     set("Truncate…", `TRUNCATE TABLE ${quoteQualified(kind, name)}`, true),

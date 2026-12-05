@@ -8,6 +8,20 @@ export interface SchemaObject {
   meta?: Record<string, unknown>;
 }
 
+/**
+ * Per-object size, for the export/backup pickers. Every engine answers this
+ * from its catalog, never with a COUNT(*) scan — picking 90 collections must
+ * not cost 90 full table reads. `exact: false` means the number is a planner
+ * estimate (Postgres reltuples, MySQL table_rows) and the UI says "~".
+ */
+export interface ObjectStat {
+  /** Matches `SchemaObject.name` exactly, schema qualification included. */
+  name: string;
+  rows?: number;
+  bytes?: number;
+  exact?: boolean;
+}
+
 export interface ColumnInfo {
   name: string;
   dataType: string;
@@ -84,6 +98,8 @@ export interface DbAdapter {
   updateRow?(change: RowChange): Promise<{ affectedRows: number }>;
   /** Bulk insert used by the CSV/Excel importer. */
   insertRows?(database: string, table: string, columns: string[], rows: unknown[][]): Promise<{ inserted: number }>;
+  /** Optional — catalog-based row/byte estimates per object. */
+  listObjectStats?(database: string): Promise<ObjectStat[]>;
   /** Foreign keys for the ER diagram. */
   listRelations?(database: string): Promise<Relation[]>;
   /** Explicit transactions: statements passing `transactionId` run on the

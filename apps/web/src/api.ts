@@ -5,6 +5,7 @@ import type {
   BackupJobDto,
   ConnectionConfig,
   ConnectionInput,
+  ObjectStatDto,
   QueryHistoryEntry,
   QueryResultDto,
   RelationDto,
@@ -76,6 +77,10 @@ export const api = {
   listObjects: (id: string, database: string) =>
     request<SchemaObjectDto[]>(
       `/api/connections/${id}/databases/${encodeURIComponent(database)}/objects`,
+    ),
+  listObjectStats: (id: string, database: string) =>
+    request<ObjectStatDto[]>(
+      `/api/connections/${id}/databases/${encodeURIComponent(database)}/object-stats`,
     ),
   describeObject: (id: string, database: string, name: string) =>
     request<ColumnInfoDto[]>(
@@ -160,6 +165,34 @@ export const api = {
     return `/api/connections/${id}/export?${params.toString()}`;
   },
 
+  /**
+   * Multi-table export, as a live `Response`. The body is deliberately left
+   * unread: a caller saving to a file the user picked pipes it straight to
+   * disk, and reading it here as a Blob first would put the whole bundle —
+   * gigabytes, for a real database — in browser memory.
+   */
+  exportBundleResponse: async (
+    id: string,
+    body: {
+      database: string;
+      tables: string[];
+      format: "json" | "csv" | "xlsx" | "sql";
+      limit?: number;
+      includeSchema?: boolean;
+    },
+  ): Promise<Response> => {
+    const res = await fetch(`/api/connections/${id}/export-bundle`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const j = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
+      throw new Error(j?.error?.message ?? `Export failed (${res.status})`);
+    }
+    return res;
+  },
+
   // ---- Settings & AI ----
   settings: () => request<{ aiConfigured: boolean; aiKeySource: "settings" | "env" | null; aiModel: string }>("/api/settings"),
   saveSettings: (patch: { anthropicApiKey?: string | null; aiModel?: string | null }) =>
@@ -193,11 +226,14 @@ export const api = {
     request<{ files: BackupFileDto[]; jobs: BackupJobDto[] }>(`/api/backups${connectionId ? `?connectionId=${encodeURIComponent(connectionId)}` : ""}`),
   backupTools: (id: string) =>
     request<{ supported: boolean; backup?: { tool: string; available: boolean }; restore?: { tool: string; available: boolean } }>(`/api/connections/${id}/backup-tools`),
-  startBackup: (id: string, database: string) =>
-    request<BackupJobDto>(`/api/connections/${id}/backup`, { method: "POST", body: JSON.stringify({ database }) }),
+  startBackup: (id: string, database: string, tables?: string[]) =>
+    request<BackupJobDto>(`/api/connections/${id}/backup`, { method: "POST", body: JSON.stringify({ database, tables }) }),
   startRestore: (id: string, database: string, file: string) =>
     request<BackupJobDto>(`/api/connections/${id}/restore`, { method: "POST", body: JSON.stringify({ database, file }) }),
   deleteBackup: (file: string) => request<{ file: string }>(`/api/backups/${encodeURIComponent(file)}`, { method: "DELETE" }),
+  downloadBackupUrl: (file: string) => `/api/backups/${encodeURIComponent(file)}/download`,
+  revealBackup: (file: string) =>
+    request<{ revealed: boolean }>(`/api/backups/${encodeURIComponent(file)}/reveal`, { method: "POST" }),
 
   // ---- Import ----
   parseImport: (name: string, data: string, limit?: number, delimiter?: string) =>

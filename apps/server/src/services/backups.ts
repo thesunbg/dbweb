@@ -47,6 +47,24 @@ export function listBackupFiles(): BackupFileDto[] {
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
+/** Absolute path of a backup file, or null when it is not on disk. */
+export function backupFilePath(file: string): string | null {
+  const path = join(backupsDir(), sanitizeFile(file));
+  return existsSync(path) ? path : null;
+}
+
+/**
+ * Show the dump in Finder. The server is pinned to 127.0.0.1 and the files
+ * live under the user's own ~/.dbweb, so this only ever reveals something
+ * they already own — but it is still macOS-only, hence the platform guard.
+ */
+export function revealBackupFile(file: string): void {
+  const path = backupFilePath(file);
+  if (!path) throw new Error("Backup file not found");
+  if (process.platform !== "darwin") throw new Error("Reveal in Finder is macOS-only");
+  spawn("open", ["-R", path], { stdio: "ignore" }).unref();
+}
+
 export function deleteBackupFile(file: string): boolean {
   const safe = sanitizeFile(file);
   const path = join(backupsDir(), safe);
@@ -79,23 +97,31 @@ export async function toolAvailable(tool: string): Promise<boolean> {
   });
 }
 
-export async function startBackup(connectionId: string, database: string): Promise<BackupJobDto> {
+/**
+ * `tables` narrows the dump to those objects (pg_dump -t / a mysqldump table
+ * list / mongodump --nsInclude). Omitted or empty means the whole database.
+ */
+export async function startBackup(connectionId: string, database: string, tables?: string[]): Promise<BackupJobDto> {
   const conn = await getConnection(connectionId, true);
   if (!conn) throw new Error("Connection not found");
   const tools = toolsFor(conn.kind);
   if (!tools) throw new Error(`Backup is not supported for ${conn.kind}`);
   if (!(await toolAvailable(tools.backup))) throw new Error(`${tools.backup} not found in PATH — install the ${conn.kind} client tools first.`);
 
+  const picked = (tables ?? []).filter((t) => t.trim().length > 0);
   const ep = await getEndpoint(connectionId);
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
   const safeName = conn.name.replace(/[^\w.-]+/g, "_");
   const ext = conn.kind === "postgres" ? "dump" : conn.kind === "mysql" ? "sql" : "archive";
-  const file = `${safeName}-${database}-${stamp}.${ext}`;
+  // Name partial dumps so a restore can't be mistaken for a full one: a
+  // single table gets its own name, several get a count.
+  const scope = picked.length === 0 ? "" : picked.length === 1 ? `-${picked[0]!.replace(/[^\w.-]+/g, "_")}` : `-${picked.length}tables`;
+  const file = `${safeName}-${database}${scope}-${stamp}.${ext}`;
   const path = join(backupsDir(), file);
 
-  const { cmd, args, env } = backupCommand(conn, ep, database, path);
+  const { cmd, args, env } = backupCommand(conn, ep, database, path, picked);
   const job = runJob({ connectionId, kind: "backup", database, file, cmd, args, env });
-  writeFileSync(`${path}.json`, JSON.stringify({ connectionId, connectionName: conn.name, kind: conn.kind, database }, null, 2));
+  writeFileSync(`${path}.json`, JSON.stringify({ connectionId, connectionName: conn.name, kind: conn.kind, database, tables: picked.length > 0 ? picked : undefined }, null, 2));
   return job;
 }
 
@@ -113,17 +139,25 @@ export async function startRestore(connectionId: string, database: string, file:
   return runJob({ connectionId, kind: "restore", database, file, cmd, args, env, stdinFile });
 }
 
-function backupCommand(conn: ConnectionConfig, ep: { host: string; port: number }, database: string, path: string) {
+function backupCommand(conn: ConnectionConfig, ep: { host: string; port: number }, database: string, path: string, tables: string[]) {
   const env: Record<string, string> = { ...(process.env as Record<string, string>) };
   if (conn.kind === "postgres") {
     if (conn.password) env.PGPASSWORD = conn.password;
-    return { cmd: "pg_dump", args: ["-h", ep.host, "-p", String(ep.port), "-U", conn.username ?? "postgres", "-d", database, "-F", "c", "-f", path], env };
+    // -t takes a *pattern*; double-quoting each part keeps mixed-case and
+    // punctuated identifiers from being folded to lower case.
+    const only = tables.flatMap((t) => ["-t", t.split(".").map((p) => `"${p.replace(/"/g, '""')}"`).join(".")]);
+    return { cmd: "pg_dump", args: ["-h", ep.host, "-p", String(ep.port), "-U", conn.username ?? "postgres", "-d", database, "-F", "c", ...only, "-f", path], env };
   }
   if (conn.kind === "mysql") {
     if (conn.password) env.MYSQL_PWD = conn.password;
-    return { cmd: "mysqldump", args: ["-h", ep.host, "-P", String(ep.port), "-u", conn.username ?? "root", "--single-transaction", "--routines", "--triggers", `--result-file=${path}`, database], env };
+    // mysqldump ignores --routines once a table list is present (stored
+    // programs are database-scoped), so drop it rather than emit a warning.
+    const base = ["-h", ep.host, "-P", String(ep.port), "-u", conn.username ?? "root", "--single-transaction", "--triggers"];
+    if (tables.length === 0) base.push("--routines");
+    return { cmd: "mysqldump", args: [...base, `--result-file=${path}`, database, ...tables], env };
   }
-  return { cmd: "mongodump", args: [`--uri=${mongoUri(conn, ep)}`, "--db", database, "--gzip", `--archive=${path}`], env };
+  const only = tables.map((t) => `--nsInclude=${database}.${t}`);
+  return { cmd: "mongodump", args: [`--uri=${mongoUri(conn, ep)}`, "--db", database, ...only, "--gzip", `--archive=${path}`], env };
 }
 
 function restoreCommand(conn: ConnectionConfig, ep: { host: string; port: number }, database: string, path: string) {

@@ -1,7 +1,50 @@
+import { PassThrough, Readable } from "node:stream";
 import type { FastifyInstance, FastifyReply } from "fastify";
-import ExcelJS from "exceljs";
-import type { DbKind } from "@dbweb/shared-types";
+import { z } from "zod";
+import type { DbAdapter } from "@dbweb/adapters";
 import { getAdapter } from "../services/adapter-pool.js";
+import { getConnection } from "../store/connections.js";
+import { zipStream, type ZipSource } from "../services/zip.js";
+import {
+  csvChunks,
+  fetchDdl,
+  fetchTable,
+  isExportable,
+  jsonChunks,
+  sqlInsertChunks,
+  supportsSqlFormat,
+  writeXlsxStream,
+  type TableData,
+} from "../services/table-export.js";
+
+/**
+ * Two shapes of the same idea:
+ *
+ *  - `GET  /api/connections/:id/export`        one table, one file.
+ *  - `POST /api/connections/:id/export-bundle` N tables. CSV/JSON come back as
+ *                                              a .zip, SQL as one .sql script,
+ *                                              XLSX as one workbook with a
+ *                                              sheet per table.
+ *
+ * Both are unbounded by default — the user clicked "Export" expecting *the
+ * whole table*, not a silently capped slice. `limit` opts into a cap.
+ *
+ * The bundle route streams. It used to read every table into an array and
+ * then encode the lot into one Buffer, so exporting a 4 GB database needed
+ * 4 GB of rows plus a 4 GB archive resident before the first byte left the
+ * process. Now each table is read, encoded and written out in turn, and the
+ * zip is produced on the way past, so the high-water mark is one table.
+ *
+ * What that costs: the response is chunked, so there is no Content-Length
+ * and no determinate progress bar, and a failure after the first byte cannot
+ * become a JSON error — the stream is destroyed instead, which the browser
+ * reports as a failed download rather than a short file. Connection, engine
+ * and format are checked before any header goes out, and so is the first
+ * table, which is where nearly every export failure actually happens.
+ *
+ * A single table bigger than memory is still out of reach here; Backups
+ * (pg_dump/mysqldump/mongodump) is the tool for that and the UI says so.
+ */
 
 interface ExportQuery {
   database: string;
@@ -10,260 +53,265 @@ interface ExportQuery {
   limit?: string;
 }
 
-/**
- * Single-table dump endpoint. Builds a select-all (or `db.coll.find()` on
- * Mongo) and streams the formatted output. By default the export is
- * unbounded — the user clicked "Export CSV" on a table expecting *the
- * whole table*, not a silently capped slice. Callers who do want a cap
- * pass `?limit=<n>`.
- *
- * The buffered (in-memory) encoder is fine for small/medium tables; for
- * really huge dumps (multi-GB) the user should reach for
- * mysqldump/pg_dump/mongoexport. Switching this endpoint to a streaming
- * encoder is the right follow-up if anyone reports OOM.
- */
+const bundleSchema = z.object({
+  database: z.string().min(1),
+  tables: z.array(z.string().min(1)).min(1).max(500),
+  format: z.enum(["json", "csv", "xlsx", "sql"]),
+  /** Row cap per table. Omitted means "everything". */
+  limit: z.number().int().positive().optional(),
+  /** SQL only: prepend a best-effort CREATE TABLE before the INSERTs. */
+  includeSchema: z.boolean().optional(),
+});
 
 export async function exportRoutes(app: FastifyInstance): Promise<void> {
   app.get("/api/connections/:id/export", async (req, reply) => {
     const { id } = req.params as { id: string };
     const q = req.query as ExportQuery;
     if (!q.database || !q.table || !q.format) {
-      return reply
-        .code(400)
-        .send({ ok: false, error: { code: "BAD_INPUT", message: "database, table, format required" } });
+      return bad(reply, "BAD_INPUT", "database, table, format required");
     }
     if (!["json", "csv", "xlsx"].includes(q.format)) {
-      return reply
-        .code(400)
-        .send({ ok: false, error: { code: "BAD_INPUT", message: "format must be json|csv|xlsx" } });
+      return bad(reply, "BAD_INPUT", "format must be json|csv|xlsx");
     }
-    // When the client passes `?limit=N` we honor it; otherwise we leave the
-    // row count uncapped on purpose (see the comment on this endpoint).
     const parsedLimit = q.limit ? parseInt(q.limit, 10) : NaN;
-    const maxRows: number | undefined =
-      Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : undefined;
+    const maxRows = Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : undefined;
+
+    // Check the stored kind first: opening a connection only to refuse the
+    // export wastes a dial-out (and a pool slot) on every KV store.
+    const conn = await getConnection(id);
+    if (!conn) return bad(reply, "NOT_FOUND", "Connection not found", 404);
+    if (!isExportable(conn.kind)) {
+      return bad(reply, "NOT_SUPPORTED", "Export not applicable to key-value stores");
+    }
 
     let adapter;
     try {
       adapter = await getAdapter(id);
     } catch (err) {
-      return reply
-        .code(400)
-        .send({ ok: false, error: { code: "CONNECT_FAILED", message: (err as Error).message } });
+      return bad(reply, "CONNECT_FAILED", (err as Error).message);
     }
 
-    if (adapter.kind === "redis" || adapter.kind === "dragonfly") {
-      return reply.code(400).send({
-        ok: false,
-        error: { code: "NOT_SUPPORTED", message: "Export not applicable to key-value stores" },
-      });
-    }
-
-    const statement = buildSelectAll(adapter.kind, q.database, q.table, maxRows);
-    let result;
+    let data: TableData;
     try {
-      // The adapter's `execute` uses its own internal default cap when
-      // `maxRows` is omitted (1000 rows). For an export endpoint that
-      // default would silently truncate; pass MAX_SAFE_INTEGER so the
-      // adapter's truncate-check is a no-op when the caller asked for "all".
-      result = await adapter.execute(statement, {
-        maxRows: maxRows ?? Number.MAX_SAFE_INTEGER,
-      });
+      data = await fetchTable(adapter, q.database, q.table, maxRows);
     } catch (err) {
-      return reply.code(400).send({
-        ok: false,
-        error: { code: "EXPORT_FAILED", message: (err as Error).message },
-      });
+      return bad(reply, "EXPORT_FAILED", (err as Error).message);
     }
 
-    const safeName = q.table.replace(/[^\w.-]/g, "_");
-    const filename = `${safeName}.${q.format}`;
+    const safeName = safeFile(q.table);
+    reply.header("Content-Disposition", `attachment; filename="${safeName}.${q.format}"`);
 
+    // Chunked out, like the bundle route. Building the answer as one string
+    // put a hard ceiling on this endpoint that had nothing to do with memory
+    // pressure: `JSON.stringify` of a table past ~536 million characters
+    // throws `RangeError: Invalid string length`, V8's maximum, so a large
+    // table failed outright rather than exporting slowly.
     if (q.format === "json") {
       reply.header("Content-Type", "application/json; charset=utf-8");
-      reply.header("Content-Disposition", `attachment; filename="${filename}"`);
-      const docs = result.rows.map((r) =>
-        Object.fromEntries(result.fields.map((f, i) => [f, r[i]])),
-      );
-      return JSON.stringify(docs, jsonReplacer, 2);
+      return reply.send(Readable.from(jsonChunks(data.fields, data.rows)));
     }
-
     if (q.format === "csv") {
       reply.header("Content-Type", "text/csv; charset=utf-8");
-      reply.header("Content-Disposition", `attachment; filename="${filename}"`);
-      // Prepend UTF-8 BOM so Excel auto-detects encoding and renders Unicode
-      // text (Vietnamese etc.) correctly without an Import-Wizard detour.
-      return "﻿" + rowsToCsv(result.fields, result.rows);
+      return reply.send(Readable.from(csvChunks(data.fields, data.rows, true)));
     }
-
-    // xlsx — stream the workbook directly into the response. ExcelJS only
-    // exposes a buffer API for `xlsx.write`, but the buffer is built lazily
-    // and acceptably fast for up to ~100k rows. For huge dumps the user
-    // should pick JSON/CSV.
     reply.header(
       "Content-Type",
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     );
-    reply.header("Content-Disposition", `attachment; filename="${filename}"`);
-    return rowsToXlsx(result.fields, result.rows, safeName);
+    const out = new PassThrough();
+    void writeXlsxStream(out, (async function* () { yield data; })()).catch((err: Error) => {
+      req.log.error({ err }, "xlsx export failed mid-stream");
+      out.destroy(err);
+    });
+    return reply.send(out);
+  });
+
+  app.post("/api/connections/:id/export-bundle", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const parsed = bundleSchema.safeParse(req.body);
+    if (!parsed.success) return bad(reply, "BAD_INPUT", parsed.error.issues[0]?.message ?? "Bad input");
+    const { database, tables, format, limit, includeSchema } = parsed.data;
+
+    const conn = await getConnection(id);
+    if (!conn) return bad(reply, "NOT_FOUND", "Connection not found", 404);
+    if (!isExportable(conn.kind)) {
+      return bad(reply, "NOT_SUPPORTED", "Export not applicable to key-value stores");
+    }
+    if (format === "sql" && !supportsSqlFormat(conn.kind)) {
+      return bad(reply, "NOT_SUPPORTED", `SQL export is not available for ${conn.kind}`);
+    }
+
+    let adapter: DbAdapter;
+    try {
+      adapter = await getAdapter(id);
+    } catch (err) {
+      return bad(reply, "CONNECT_FAILED", (err as Error).message);
+    }
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const base = `${safeFile(conn.name)}-${safeFile(database)}-${stamp}`;
+
+    /**
+     * One table at a time, in the order the user picked them. Sequential on
+     * purpose: a pool holds a handful of connections and ten parallel
+     * full-table scans would starve the rest of the app — and reading ahead
+     * would put back exactly the memory this route is trying not to use.
+     */
+    async function* eachTable(): AsyncGenerator<TableData> {
+      for (const table of tables) {
+        try {
+          yield await fetchTable(adapter, database, table, limit);
+        } catch (err) {
+          throw new Error(`${table}: ${(err as Error).message}`);
+        }
+      }
+    }
+
+    // Read the first table before any header goes out. Almost every failure
+    // this route sees — a table that is gone, a permission the user does not
+    // have, a connection that drops — happens on the first read, and once the
+    // response has started the only thing left is to destroy it. Paying for
+    // one table up front (which the loop holds anyway) keeps a real
+    // `EXPORT_FAILED` with the engine's own message for that case.
+    const pending = eachTable();
+    let head: IteratorResult<TableData>;
+    try {
+      head = await pending.next();
+    } catch (err) {
+      return bad(reply, "EXPORT_FAILED", (err as Error).message);
+    }
+    async function* allTables(): AsyncGenerator<TableData> {
+      if (head.done) return;
+      yield head.value;
+      yield* pending;
+    }
+
+    const attach = (filename: string, mime: string): void => {
+      reply.header("Content-Disposition", `attachment; filename="${filename}"`);
+      reply.type(mime);
+    };
+
+    if (format === "sql") {
+      attach(`${base}.sql`, "application/sql; charset=utf-8");
+      return reply.send(Readable.from(sqlBundle(adapter, database, includeSchema === true, conn.name, tables.length, allTables())));
+    }
+
+    if (format === "xlsx") {
+      attach(`${base}.xlsx`, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+      // WorkbookWriter pushes into a stream rather than returning one, so the
+      // reply gets the read end and the writer runs alongside it. A failure
+      // has to be forwarded by hand or the download would hang on a stream
+      // nobody is going to end.
+      const out = new PassThrough();
+      void writeXlsxStream(out, allTables()).catch((err: Error) => {
+        req.log.error({ err }, "xlsx export failed mid-stream");
+        out.destroy(err);
+      });
+      return reply.send(out);
+    }
+
+    // csv / json — a single table needs no archive wrapper.
+    const ext = format;
+    const encode = (t: TableData): Generator<string> =>
+      format === "csv" ? csvChunks(t.fields, t.rows, true) : jsonChunks(t.fields, t.rows);
+
+    if (tables.length === 1) {
+      const mime = format === "csv" ? "text/csv; charset=utf-8" : "application/json; charset=utf-8";
+      attach(`${safeFile(tables[0]!)}.${ext}`, mime);
+      return reply.send(
+        Readable.from(
+          (async function* () {
+            for await (const t of allTables()) yield* encode(t);
+          })(),
+        ),
+      );
+    }
+
+    attach(`${base}.zip`, "application/zip");
+    const taken = new Set<string>();
+    async function* entries(): AsyncGenerator<ZipSource> {
+      for await (const t of allTables()) {
+        // The entry's `data` is pulled lazily, after the zip writer has put
+        // this entry's header out — so the name has to be claimed now, in
+        // selection order, while the body is produced later.
+        yield {
+          name: uniqueEntryName(`${safeFile(t.table)}.${ext}`, taken),
+          data: (async function* () {
+            yield* encode(t);
+          })(),
+        };
+      }
+    }
+    return reply.send(Readable.from(zipStream(entries())));
   });
 }
 
-/**
- * Build a dialect-aware SELECT *. Mongo gets a shell expression because the
- * adapter dispatches on the `db.` prefix; Redis is rejected before this is
- * called.
- *
- * `maxRows = undefined` means "no cap" — emit the statement without a
- * LIMIT/TOP/FETCH clause so the whole table comes back. The route layer
- * decides whether to cap; this helper just renders what it's told.
- */
-function buildSelectAll(
-  kind: DbKind,
+/** The `-- header` block plus every table's DDL and INSERTs, streamed. */
+async function* sqlBundle(
+  adapter: DbAdapter,
   database: string,
-  table: string,
-  maxRows: number | undefined,
-): string {
-  if (kind === "mongodb") {
-    // The shell evaluator only auto-limits when the user didn't set one;
-    // we only emit an explicit `.limit()` when the caller actually wants
-    // a cap. Without it the runner pulls every document.
-    return maxRows == null
-      ? `db.${table}.find()`
-      : `db.${table}.find().limit(${maxRows})`;
-  }
-  const t = quoteSqlTable(kind, table);
-  if (kind === "mssql") return maxRows == null ? `SELECT * FROM ${t}` : `SELECT TOP ${maxRows} * FROM ${t}`;
-  if (kind === "oracle")
-    return maxRows == null
-      ? `SELECT * FROM ${t}`
-      : `SELECT * FROM ${t} FETCH FIRST ${maxRows} ROWS ONLY`;
-  if (kind === "clickhouse") {
-    // ClickHouse takes LIMIT just like Postgres but its `database.table`
-    // qualification doesn't survive the SQL-quoting helper (which targets
-    // Postgres-style "schema"."table"). Quote each part with backticks and
-    // build the qualified name directly.
-    const dot = table.indexOf(".");
-    const w = (s: string) => `\`${s.replace(/`/g, "``")}\``;
-    const qualified = dot === -1 ? w(table) : `${w(table.slice(0, dot))}.${w(table.slice(dot + 1))}`;
-    return maxRows == null
-      ? `SELECT * FROM ${qualified}`
-      : `SELECT * FROM ${qualified} LIMIT ${maxRows}`;
-  }
-  // postgres / mysql / mariadb
-  return maxRows == null ? `SELECT * FROM ${t}` : `SELECT * FROM ${t} LIMIT ${maxRows}`;
-  // `database` is currently unused at this layer — the adapter selects the
-  // right DB internally based on its own state. Kept on the signature so we
-  // can route per-DB pool selection later without changing callers.
-  void database;
-}
-
-function quoteSqlTable(kind: DbKind, name: string): string {
-  const dot = name.indexOf(".");
-  const [schema, table] =
-    dot === -1 ? [null, name] : [name.slice(0, dot), name.slice(dot + 1)];
-  if (kind === "mssql") {
-    const w = (s: string) => `[${s.replace(/]/g, "]]")}]`;
-    return schema ? `${w(schema)}.${w(table)}` : w(table);
-  }
-  if (kind === "postgres" || kind === "oracle") {
-    const w = (s: string) => `"${s.replace(/"/g, '""')}"`;
-    return schema ? `${w(schema)}.${w(table)}` : w(table);
-  }
-  const w = (s: string) => `\`${s.replace(/`/g, "``")}\``;
-  return schema ? `${w(schema)}.${w(table)}` : w(table);
-}
-
-/**
- * Coerce a Mongo/BSON-flavored value to a plain string scalar before CSV/Excel
- * serialization. Without this, ObjectId and Date go through JSON.stringify
- * and gain literal `"..."` wrappers — which then collide with CSV's own
- * quoting rules and produce `"""hex"""` triple-quoted cells.
- */
-function toCellValue(v: unknown): string | number | boolean | null {
-  if (v === null || v === undefined) return null;
-  if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
-    return v;
-  }
-  if (v instanceof Date) return v.toISOString();
-  if (typeof v === "object") {
-    const bson = (v as { _bsontype?: string })._bsontype;
-    if (bson === "ObjectID" || bson === "ObjectId") {
-      return (v as { toString(): string }).toString();
+  includeSchema: boolean,
+  connName: string,
+  tableCount: number,
+  tables: AsyncIterable<TableData>,
+): AsyncGenerator<string> {
+  yield sqlHeader(connName, database, tableCount, includeSchema);
+  for await (const t of tables) {
+    yield `\n-- ----------------------------------------------------------\n`;
+    yield `-- ${t.table} (${t.rows.length} rows)\n`;
+    yield `-- ----------------------------------------------------------\n`;
+    if (includeSchema) {
+      const ddl = await fetchDdl(adapter, database, t.table);
+      if (ddl) {
+        if (!ddl.exact) {
+          yield `-- NOTE: reconstructed from column metadata — no indexes,\n`;
+          yield `--       foreign keys, checks or triggers. Use Backups for an exact dump.\n`;
+        }
+        yield ddl.sql + "\n\n";
+      } else {
+        yield `-- (schema unavailable for this object)\n`;
+      }
     }
-    return JSON.stringify(v, jsonReplacer);
+    yield* sqlInsertChunks(adapter.kind, database, t.table, t.fields, t.rows);
   }
-  return String(v);
 }
 
-function csvEscape(v: unknown): string {
-  const cell = toCellValue(v);
-  if (cell === null) return "";
-  // Normalize every flavour of in-field line break to CRLF. Excel for Mac
-  // famously respects quote-state for embedded CRLF but treats a *lone* LF
-  // as a hard row terminator even inside `"…"` — so a multi-line text field
-  // (Vietnamese poems, addresses, JSON blobs with `\n`) silently truncates
-  // the import. Forcing CRLF here keeps embedded line breaks visible
-  // *and* parseable.
-  const s = String(cell).replace(/\r\n|\r|\n/g, "\r\n");
-  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
-  return s;
+function sqlHeader(connName: string, database: string, tableCount: number, withSchema: boolean): string {
+  return [
+    `-- dbweb export`,
+    `-- connection : ${connName}`,
+    `-- database   : ${database}`,
+    `-- tables     : ${tableCount}`,
+    `-- generated  : ${new Date().toISOString()}`,
+    `--`,
+    withSchema
+      ? `-- Schema is best-effort; see the per-table notes below.`
+      : `-- Data only (INSERT statements). Tick "Include schema" for CREATE TABLE.`,
+    `-- For a faithful dump with indexes and triggers, use Backups (pg_dump / mysqldump).`,
+    ``,
+  ].join("\n");
 }
 
-function rowsToCsv(fields: string[], rows: unknown[][]): string {
-  const lines: string[] = [fields.map((f) => csvEscape(f)).join(",")];
-  for (const r of rows) lines.push(r.map(csvEscape).join(","));
-  // CRLF per RFC4180. Excel for Mac in particular needs CRLF as the record
-  // terminator so it can tell a real row boundary apart from a literal `\n`
-  // embedded inside a quoted field — with LF-only files it often treats
-  // the embedded newline as a record break and truncates the import after
-  // a few thousand rows.
-  return lines.join("\r\n");
+/** Strip anything that would break a Content-Disposition or a zip entry path. */
+function safeFile(name: string): string {
+  return name.replace(/[^\w.-]+/g, "_").replace(/^\.+/, "_") || "export";
 }
 
-async function rowsToXlsx(
-  fields: string[],
-  rows: unknown[][],
-  sheetName: string,
-): Promise<Buffer> {
-  const wb = new ExcelJS.Workbook();
-  // Excel caps sheet names at 31 chars and disallows certain symbols.
-  const safeSheet = sheetName.slice(0, 31).replace(/[\\/?*\[\]:]/g, "_") || "Sheet1";
-  const sheet = wb.addWorksheet(safeSheet);
-
-  sheet.columns = fields.map((f) => ({ header: f, key: f, width: Math.min(40, Math.max(10, f.length + 2)) }));
-  // Style the header so the dump is immediately readable when opened.
-  sheet.getRow(1).font = { bold: true };
-  sheet.getRow(1).alignment = { vertical: "middle" };
-  sheet.getRow(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF0F0F0" } };
-
-  for (const r of rows) {
-    const cells: Record<string, string | number | boolean | null> = {};
-    fields.forEach((f, i) => {
-      // Same coercion as CSV — keeps ObjectId hex strings and Date ISO
-      // strings as scalar cells, JSON-encodes only plain nested objects.
-      cells[f] = toCellValue(r[i]);
-    });
-    sheet.addRow(cells);
+function uniqueEntryName(name: string, taken: Set<string>): string {
+  if (!taken.has(name.toLowerCase())) {
+    taken.add(name.toLowerCase());
+    return name;
   }
-
-  // exceljs returns ArrayBuffer-like; cast to Node Buffer for Fastify.
-  const ab = (await wb.xlsx.writeBuffer()) as ArrayBuffer;
-  return Buffer.from(ab);
+  const dot = name.lastIndexOf(".");
+  const stem = dot === -1 ? name : name.slice(0, dot);
+  const ext = dot === -1 ? "" : name.slice(dot);
+  let n = 2;
+  let candidate = `${stem}-${n}${ext}`;
+  while (taken.has(candidate.toLowerCase())) candidate = `${stem}-${++n}${ext}`;
+  taken.add(candidate.toLowerCase());
+  return candidate;
 }
 
-function jsonReplacer(_k: string, v: unknown): unknown {
-  // ObjectId from either driver line — fall back to its hex string form.
-  if (v && typeof v === "object") {
-    const bson = (v as { _bsontype?: string })._bsontype;
-    if (bson === "ObjectID" || bson === "ObjectId") {
-      return (v as { toString(): string }).toString();
-    }
-  }
-  return v;
+function bad(reply: FastifyReply, code: string, message: string, status = 400) {
+  return reply.code(status).send({ ok: false, error: { code, message } });
 }
-
-function sendError(reply: FastifyReply, code: string, message: string): void {
-  void reply.code(400).send({ ok: false, error: { code, message } });
-}
-void sendError; // reserved for future fine-grained errors

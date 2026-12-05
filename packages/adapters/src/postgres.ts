@@ -2,6 +2,7 @@ import pg from "pg";
 import type { ConnectionConfig } from "@dbweb/shared-types";
 import type {
   ColumnInfo,
+  ObjectStat,
   DbAdapter,
   DbStats,
   ExecuteOptions,
@@ -108,6 +109,43 @@ class PostgresAdapter implements DbAdapter {
       kind: r.table_type === "VIEW" ? ("view" as const) : ("table" as const),
       meta: { schema: r.schema_name, rawName: r.table_name },
     }));
+  }
+
+  /**
+   * reltuples is the planner's row estimate, refreshed by ANALYZE/autovacuum.
+   * It is -1 on PG 14+ for a relation that has never been analyzed (0 on
+   * older servers, which is indistinguishable from a genuinely empty table) —
+   * either way we report "unknown" rather than a confident wrong number.
+   * pg_total_relation_size includes indexes and TOAST, which is what "how big
+   * is this table on disk" means to anyone asking.
+   */
+  async listObjectStats(database: string): Promise<ObjectStat[]> {
+    const res = await this.getPool(database).query<{
+      schema_name: string;
+      table_name: string;
+      row_estimate: string;
+      bytes: string;
+    }>(
+      `SELECT n.nspname AS schema_name,
+              c.relname  AS table_name,
+              c.reltuples::bigint AS row_estimate,
+              pg_total_relation_size(c.oid) AS bytes
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE c.relkind IN ('r', 'p', 'm', 'f')
+         AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+         AND n.nspname NOT LIKE 'pg\\_toast%'
+         AND n.nspname NOT LIKE 'pg\\_temp%'`,
+    );
+    return res.rows.map((r) => {
+      const rows = Number(r.row_estimate);
+      return {
+        name: r.schema_name === "public" ? r.table_name : `${r.schema_name}.${r.table_name}`,
+        rows: Number.isFinite(rows) && rows >= 0 ? rows : undefined,
+        bytes: Number(r.bytes),
+        exact: false,
+      };
+    });
   }
 
   async describeObject(database: string, name: string): Promise<ColumnInfo[]> {

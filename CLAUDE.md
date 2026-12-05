@@ -88,7 +88,29 @@ Two completed examples to cargo-cult:
 
 - **Postgres `execute()`** must include both `rows` *and* `affectedRows` when the statement uses `RETURNING`. Discarding rows for DML is a footgun — see the git history for the bug fix.
 - **MySQL information_schema** returns column names in upper-case on 8.x default builds. Always alias (`SELECT column_name AS col_name …`) and read the lower-case alias. Same trap for `getStats` and `describeObject`.
+- **MongoDB `CursorProxy` is a thenable.** `mongodb-shell.ts` wraps the user's
+  expression in `(async () => (<expr>))()`, so a bare `db.x.find()` is *adopted*
+  by that async IIFE — it calls `.then()` on the proxy and the caller never sees
+  a cursor. Any policy applied "at the top level after await" therefore never
+  runs. That is how the editor's auto-`.limit()` silently did nothing for a
+  year: `db.settings.find()` pulled all 134k docs / 4 GB of `portal_db.settings`
+  (4+ min, then a dropped connection), while `db.settings.find().limit(200)`
+  took 314 ms. The limit now lives in one `resolve()` inside `wrapCursor`, which
+  both `toArray()` and `then()` go through. If you add another way to drain a
+  cursor, route it through `resolve()` too.
+- **Aggregation cursors have no `.limit()`** on `mongodb@6` (it is a pipeline
+  stage there, unlike `mongodb@3.7`). `resolve()` typeof-checks and falls back
+  to slicing client-side — don't "simplify" that away or every `aggregate()` in
+  the workbench throws on the modern driver.
 - **MongoDB** ships two drivers side-by-side (modern `mongodb@6` + legacy `mongodb@3.7`). The dispatcher tries modern first, falls back on wire-version mismatch. Don't add code that assumes a single driver.
+- **Redis/Dragonfly `database`** is a numbered slot, never a name. `toSlot()` in
+  `redis.ts` coerces anything else to 0 — do not go back to `Number(config.database)`.
+  A non-numeric value (hosted providers put a namespace there; the "Assets"
+  connection had `assets`) became `SELECT NaN`, which ioredis issues *itself*
+  during connection setup, so the rejection belonged to no caller and killed the
+  whole server process. Same reason `getClient()` keeps a permanent `error`
+  listener. `apps/server/src/index.ts` logs `unhandledRejection` instead of dying,
+  as a second line of defence; `uncaughtException` is left alone on purpose.
 - **ClickHouse inline edit** is intentionally absent — `ALTER … UPDATE` is async, no synchronous affected-row count, so the route returns 501 NOT_SUPPORTED and `TableBrowser` hides the edit affordance via `connection.kind !== "clickhouse"`.
 
 ## Per-call database context
@@ -123,6 +145,7 @@ to the stored secret.
 | Transactions | `/tx/begin|commit|rollback`; adapters `beginTransaction/commit/rollback` pin a client (pg, mysql). Open tx keeps the adapter alive via `touchAdapter` | "⎔ Begin tx" → tx bar with Commit / Rollback; unmount rolls back |
 | AI assistant | `services/ai.ts` (`@anthropic-ai/sdk`, model from settings, default `claude-opus-5`), schema context cached 5 min; key stored encrypted in `settings` table or `ANTHROPIC_API_KEY` | `AiPanel` (⌘⇧I), `SettingsModal` |
 | Import CSV/XLSX | `/import/parse` (exceljs + RFC4180 parser) and `/connections/:id/import` → `adapter.insertRows` (pg, mysql, mongo) or literal multi-row INSERT (`services/dialect.ts`) | `ImportModal` (Tools menu / browser "↥ Import") |
+| Export tables | `routes/export.ts`: `GET /connections/:id/export` (one table) and `POST /connections/:id/export-bundle` (N tables). Encoders in `services/table-export.ts`, zip writer in `services/zip.ts` | `ExportModal` + `TablePicker`. Three entry points: Tools "↧ Export tables…", right-click a table → "Export tables…", right-click a **database** → "Export whole database…" (`selectAll`). Row/size columns from `/object-stats`, ↕ By size sort |
 | Charts | — | `ResultChart` (pure SVG, CVD-safe palette from the dataviz skill) |
 | ER diagram | `/databases/:db/relations` → `adapter.listRelations` (pg, mysql, mssql) | `ErDiagram` (mermaid, lazy-loaded) |
 | SSH tunnel | `services/tunnel.ts` (ssh2 local forward); `adapter-pool.openAdapter()` rewrites host/port to the tunnel. `ssh` JSON stored encrypted in `connections.ssh_cipher`; secrets stripped from public listings | `ConnectionForm` SSH section |
@@ -131,8 +154,92 @@ to the stored secret.
 | Compare | — | `CompareModal` + `lib/schema-index.ts describeAll()` (also used by ER + search) |
 | Schema search | — | `SchemaSearch` (⌘⇧F) |
 | Slow-query dashboard | — | `lib/insights.ts` per-kind statements rendered on the Stats tab |
-| Backups | `services/backups.ts` spawns pg_dump/mysqldump/mongodump; files + `.json` sidecar in `~/.dbweb/backups`; jobs in memory | `BackupsModal` |
+| Backups | `services/backups.ts` spawns pg_dump/mysqldump/mongodump; files + `.json` sidecar in `~/.dbweb/backups`; jobs in memory. `startBackup(id, db, tables?)` narrows the dump; `/backups/:file/download` streams it out, `/backups/:file/reveal` opens Finder | `BackupsModal` ("Only these tables" + ↓ Download / ⌕ Finder) |
 | Schedules & alerts | `services/scheduler.ts` (30s tick, interval or croner), `store/schedules.ts`; alerts + `osascript` notification. `hasActiveSchedules()` suppresses idle-exit | `SchedulesModal`, `AlertsPopover` bell |
+
+## Exporting data
+
+Two paths, and they answer different questions:
+
+- **Export tables** (`ExportModal`) reads rows through the *normal adapter*, so it
+  works for every engine and needs no CLI tools. CSV/JSON of 2+ tables come back as
+  a `.zip` (one table → the bare file), XLSX as one workbook with a sheet per table,
+  SQL as a single script.
+
+Both export routes **stream**. Peak server memory is one table, not the bundle:
+
+- `zip.ts` exports `zipStream(entries)`, an async generator. Entry sizes and CRC are
+  unknown until the data has gone past, so the local header sets GP bit 3 and the real
+  values follow in a data descriptor. Still no zip64 — >4 GB of output or >65535
+  entries throws, now mid-stream. There is no `buildZip` any more; don't reintroduce a
+  `Buffer in → Buffer out` call site.
+- `table-export.ts` holds only chunked encoders (`csvChunks`, `jsonChunks`,
+  `sqlInsertChunks`, `writeXlsxStream` over exceljs `WorkbookWriter`). The eager
+  `rowsToCsv` / `rowsToJson` / `tablesToXlsx` are gone: `JSON.stringify` of a table
+  past ~536M characters throws `RangeError: Invalid string length` (V8's limit), which
+  made a big single-table JSON export fail outright rather than be slow.
+- Responses are chunked, so **no Content-Length** and no determinate progress bar. A
+  failure after the first byte can only destroy the stream (browser: failed download).
+  The route therefore reads the *first* table before sending headers — almost every
+  real failure is there — so a missing table still answers `400 EXPORT_FAILED`.
+- Still buffered: one table's rows, via `fetchTable` → `adapter.execute`. Going finer
+  needs a cursor per adapter *and* an answer for Mongo, where the CSV column list is
+  the union of the keys of every document and so isn't known until the last one.
+- **Backups** (`BackupsModal`) shells out to pg_dump/mysqldump/mongodump and is the
+  only path that captures indexes, FKs and triggers.
+
+The tree has three context menus, not two: `hostMenuItems`, `dbMenuItems` (added for
+"Export whole database…" / "Back up database…" — a database row had no menu at all
+before, which is where people look for a whole-DB export) and `itemMenuItems`.
+`TreeAction` `export-bundle` with no `table` means "tick everything", which
+`ExportModal` does via `selectAll` once `listObjects` resolves — once per database,
+so unticking afterwards sticks.
+
+## Table row counts and sizes
+
+`DbAdapter.listObjectStats?(database)` → `{ name, rows?, bytes?, exact? }[]`,
+served by `GET /api/connections/:id/databases/:db/object-stats`. An adapter
+without it answers `[]`; the picker just hides the columns. `TablePicker` takes
+a `Map<name, ObjectStatDto>` and `sumStats()` totals a selection.
+
+- **Always from the catalog, never `COUNT(*)`.** Ticking 92 collections must not
+  cost 92 table scans. That rules out an exact answer on most engines, which is
+  what `exact: false` means — the UI then prefixes a `~` so a Postgres
+  `reltuples` figure never reads as a promise.
+- `exact: true` only for **ClickHouse** (`system.tables.total_rows`) and
+  **Mongo** (`$collStats`). Postgres/MySQL/MSSQL/Oracle are planner estimates
+  and go stale until ANALYZE / autovacuum / DBMS_STATS runs. Postgres reports
+  `reltuples = -1` for a never-analyzed relation (0 on < 14, indistinguishable
+  from empty) — map that to `undefined`, not 0.
+- **MSSQL** uses `sys.partitions` + `sys.allocation_units`, not the
+  `dm_db_*` DMVs: catalog views accept a three-part `[db].sys.x` name, DMVs
+  don't. Rows come from `index_id IN (0,1)` only, or every non-clustered index
+  gets counted again.
+- **Mongo** has no database-wide stats view, so it is one `$collStats` per
+  collection, 8 in flight. ~1.3s for 92 collections. `storageStats.size` (raw
+  BSON) not `storageSize` (compressed) — the question is how big the export is.
+  It throws on views; those are skipped, not fatal.
+- **Oracle** deliberately stays on `all_tables.num_rows/blocks` rather than
+  `dba_segments`, which needs a privilege a read-only app user rarely has.
+- Separate query from `/objects` on purpose: the name list must be tickable
+  before the stats land. `staleTime: 60_000`.
+- `ExportModal`'s memory warning keys off bytes (>200 MB) when known and falls
+  back to a table count. This matters: `portal_db` is 4.4 GB across 92
+  collections, and the old "10 tables" threshold said nothing about that.
+
+SQL-format gotchas:
+
+- `includeSchema` DDL is *exact* only for MySQL and ClickHouse (`SHOW CREATE TABLE`).
+  Everywhere else `fetchDdl()` reconstructs it from `describeObject()` columns —
+  types, nullability and the PK, nothing more — and stamps a NOTE comment saying so.
+  Don't quietly drop that comment; it is the only thing telling the user the dump
+  is lossy.
+- `literal()` in `services/dialect.ts` takes an optional `kind` so Date, ObjectId and
+  byte arrays render as real literals instead of `'"2020-01-01T…"'`. Pass the kind
+  when you add a new call site.
+- Mongo has no SQL format (`supportsSqlFormat`), Redis/Dragonfly no export at all
+  (`isExportable`). Both routes check the *stored* `conn.kind` before `getAdapter`,
+  so refusing an export never dials the server.
 
 Gotchas: Fastify `bodyLimit` is 256MB for imports. `pg_dump` must be ≥ the server
 version (Homebrew `postgresql@18` for an 18.x server). Route order matters:
@@ -177,6 +284,13 @@ carries the name, which is why renaming a group patches every member
 - `lib/prefs.ts` is the localStorage wrapper; legacy `"1"/"0"` flags
   (`sidebarCollapsed`, `treeCollapsed`) still use `readFlag/writeFlag`.
 
+- **Export saves where the user says.** `ExportModal` opens `showSaveFilePicker`
+  (folder + name in one OS sheet) and pipes the response body into the handle, so no
+  Blob is held. The picker must be awaited *first* in the click handler — Chrome only
+  grants it transient user activation, which a multi-GB export outlives — which is why
+  `bundleExtension()` recomputes the extension client-side instead of reading
+  `Content-Disposition`. No picker (Safari, the Electron browser pane) → the typed name
+  goes to the download folder via `downloadBlob`.
 - Per-connection actions (Copy URL / Edit / Duplicate / Export… / Delete) live behind a single `⋯` overflow menu (`ConnMenu` in `App.tsx`). When adding a new connection-level action, add it to that menu, not inline next to the row.
 - Long connection names use `text-overflow: ellipsis` — every `.conn-item` is fixed 36px height. Don't reintroduce per-row icons that break the alignment.
 - The kind badge (`.conn-icon`) is 24×24 with a 2-char glyph. Single-letter glyphs collide (MySQL vs MongoDB).

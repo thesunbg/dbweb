@@ -2,6 +2,7 @@ import { Connection, Request, TYPES } from "tedious";
 import type { ConnectionConfig } from "@dbweb/shared-types";
 import type {
   ColumnInfo,
+  ObjectStat,
   DbAdapter,
   DbStats,
   ExecuteOptions,
@@ -124,6 +125,36 @@ class MssqlAdapter implements DbAdapter {
       parent: database,
       kind: r[1]?.value === "VIEW" ? ("view" as const) : ("table" as const),
     }));
+  }
+
+  /**
+   * sys.partitions / sys.allocation_units are catalog views, so they take a
+   * three-part name across databases (the dm_db_* DMVs do not). Rows come
+   * from the heap or clustered index only (index_id 0/1) — summing every
+   * partition would count each non-clustered index copy as well. SQL Server
+   * calls `rows` approximate; pages are 8 KB by definition.
+   */
+  async listObjectStats(database: string): Promise<ObjectStat[]> {
+    const safe = database.replace(/[^\w]/g, "");
+    const res = await this.runQuery(
+      `SELECT t.name AS table_name,
+              (SELECT SUM(p.rows) FROM [${safe}].sys.partitions p
+                WHERE p.object_id = t.object_id AND p.index_id IN (0, 1)) AS row_count,
+              (SELECT SUM(a.used_pages) * 8192 FROM [${safe}].sys.partitions p2
+                 JOIN [${safe}].sys.allocation_units a ON a.container_id = p2.partition_id
+                WHERE p2.object_id = t.object_id) AS bytes
+       FROM [${safe}].sys.tables t`,
+    );
+    return res.rows.map((r) => {
+      const rows = r[1]?.value;
+      const bytes = r[2]?.value;
+      return {
+        name: String(r[0]?.value ?? ""),
+        rows: rows == null ? undefined : Number(rows),
+        bytes: bytes == null ? undefined : Number(bytes),
+        exact: false,
+      };
+    });
   }
 
   async listRelations(database: string): Promise<Relation[]> {

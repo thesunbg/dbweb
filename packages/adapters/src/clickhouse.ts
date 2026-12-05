@@ -2,6 +2,7 @@ import { createClient, type ClickHouseClient } from "@clickhouse/client";
 import type { ConnectionConfig } from "@dbweb/shared-types";
 import type {
   ColumnInfo,
+  ObjectStat,
   DbAdapter,
   DbStats,
   ExecuteOptions,
@@ -93,6 +94,31 @@ class ClickHouseAdapter implements DbAdapter {
       // ClickHouse "views" surface as engines like `View`, `MaterializedView`.
       kind: /view/i.test(r.engine) ? ("view" as const) : ("table" as const),
       meta: { engine: r.engine },
+    }));
+  }
+
+  /**
+   * ClickHouse tracks both counters itself, so these are real numbers, not
+   * estimates. `total_bytes` is the *compressed* on-disk size — a CSV export
+   * of the same table will be considerably larger.
+   */
+  async listObjectStats(database: string): Promise<ObjectStat[]> {
+    const c = this.getClient();
+    const res = await c.query({
+      query: `SELECT name, total_rows, total_bytes FROM system.tables WHERE database = {db: String}`,
+      query_params: { db: database },
+      format: "JSONEachRow",
+    });
+    const rows = (await res.json()) as Array<{
+      name: string;
+      total_rows: string | number | null;
+      total_bytes: string | number | null;
+    }>;
+    return rows.map((r) => ({
+      name: r.name,
+      rows: r.total_rows == null ? undefined : Number(r.total_rows),
+      bytes: r.total_bytes == null ? undefined : Number(r.total_bytes),
+      exact: true,
     }));
   }
 

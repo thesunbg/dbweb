@@ -2,6 +2,7 @@ import oracledb, { type Connection, type Pool } from "oracledb";
 import type { ConnectionConfig } from "@dbweb/shared-types";
 import type {
   ColumnInfo,
+  ObjectStat,
   DbAdapter,
   DbStats,
   ExecuteOptions,
@@ -110,6 +111,39 @@ class OracleAdapter implements DbAdapter {
         name: row[0],
         parent: schema,
         kind: row[1] === "VIEW" ? ("view" as const) : ("table" as const),
+      }));
+    });
+  }
+
+  /**
+   * num_rows and blocks are both stale until DBMS_STATS runs, and are NULL on
+   * a table that has never been analyzed — reported as unknown rather than 0.
+   * Block size is read from the tablespace rather than assumed to be 8 KB.
+   * Deliberately stays on all_tables: dba_segments would give the true
+   * on-disk size but needs a privilege a read-only app user rarely has.
+   */
+  async listObjectStats(schema: string): Promise<ObjectStat[]> {
+    return this.withConn(async (c) => {
+      const r = await c.execute<[string, number | null, number | null, number | null]>(
+        `SELECT t.table_name, t.num_rows, t.blocks, ts.block_size
+         FROM all_tables t
+         LEFT JOIN dba_tablespaces ts ON ts.tablespace_name = t.tablespace_name
+         WHERE t.owner = :owner`,
+        { owner: schema },
+        { outFormat: oracledb.OUT_FORMAT_ARRAY },
+      ).catch(() =>
+        // dba_tablespaces is privileged; fall back to the 8 KB default block.
+        c.execute<[string, number | null, number | null, number | null]>(
+          `SELECT t.table_name, t.num_rows, t.blocks, NULL FROM all_tables t WHERE t.owner = :owner`,
+          { owner: schema },
+          { outFormat: oracledb.OUT_FORMAT_ARRAY },
+        ),
+      );
+      return (r.rows ?? []).map((row) => ({
+        name: row[0],
+        rows: row[1] == null ? undefined : Number(row[1]),
+        bytes: row[2] == null ? undefined : Number(row[2]) * Number(row[3] ?? 8192),
+        exact: false,
       }));
     });
   }

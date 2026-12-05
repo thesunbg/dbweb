@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ConnectionConfig } from "@dbweb/shared-types";
 import { api } from "../api.js";
 import { Modal, confirmDialog, toast } from "../lib/ui.js";
+import { fmtBytes, fmtRows } from "../lib/format.js";
+import { sumStats, TablePicker } from "./TablePicker.js";
 
 interface Props {
   connection: ConnectionConfig;
@@ -15,8 +17,28 @@ export function BackupsModal({ connection, database, onClose }: Props) {
   const qc = useQueryClient();
   const [db, setDb] = useState(database ?? connection.database ?? "");
   const [openLog, setOpenLog] = useState<string | null>(null);
+  // Empty = dump the whole database, which is what the CLI tools do by default.
+  const [tables, setTables] = useState<string[]>([]);
+  const [pickTables, setPickTables] = useState(false);
   const tools = useQuery({ queryKey: ["backup-tools", connection.id], queryFn: () => api.backupTools(connection.id) });
   const dbs = useQuery({ queryKey: ["dbs", connection.id], queryFn: () => api.listDatabases(connection.id) });
+  const objects = useQuery({
+    queryKey: ["objects", connection.id, db],
+    queryFn: () => api.listObjects(connection.id, db),
+    enabled: pickTables && db.length > 0,
+  });
+  const statsQuery = useQuery({
+    queryKey: ["object-stats", connection.id, db],
+    queryFn: () => api.listObjectStats(connection.id, db),
+    enabled: pickTables && db.length > 0,
+    staleTime: 60_000,
+  });
+  const stats = useMemo(
+    () => new Map((statsQuery.data ?? []).map((st) => [st.name, st])),
+    [statsQuery.data],
+  );
+  const picked = useMemo(() => sumStats(tables, stats), [tables, stats]);
+
   const list = useQuery({
     queryKey: ["backups", connection.id],
     queryFn: () => api.listBackups(connection.id),
@@ -24,10 +46,10 @@ export function BackupsModal({ connection, database, onClose }: Props) {
   });
 
   const backup = useMutation({
-    mutationFn: () => api.startBackup(connection.id, db),
+    mutationFn: () => api.startBackup(connection.id, db, pickTables ? tables : undefined),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["backups", connection.id] });
-      toast.info(`Backup of ${db} started`);
+      toast.info(pickTables && tables.length > 0 ? `Backup of ${tables.length} table(s) in ${db} started` : `Backup of ${db} started`);
     },
     onError: (e) => toast.error((e as Error).message),
   });
@@ -42,6 +64,10 @@ export function BackupsModal({ connection, database, onClose }: Props) {
   const remove = useMutation({
     mutationFn: (file: string) => api.deleteBackup(file),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["backups", connection.id] }),
+    onError: (e) => toast.error((e as Error).message),
+  });
+  const reveal = useMutation({
+    mutationFn: (file: string) => api.revealBackup(file),
     onError: (e) => toast.error((e as Error).message),
   });
 
@@ -67,10 +93,52 @@ export function BackupsModal({ connection, database, onClose }: Props) {
             ))}
           </datalist>
         </label>
-        <button type="button" className="primary" disabled={!canBackup || !db || backup.isPending} onClick={() => backup.mutate()}>
+        <button
+          type="button"
+          className="primary"
+          disabled={!canBackup || !db || backup.isPending || (pickTables && tables.length === 0)}
+          onClick={() => backup.mutate()}
+        >
           ↓ Back up now
         </button>
       </div>
+
+      <label className="inline">
+        <input
+          type="checkbox"
+          checked={pickTables}
+          onChange={(e) => {
+            setPickTables(e.target.checked);
+            if (!e.target.checked) setTables([]);
+          }}
+        />{" "}
+        Only these tables
+      </label>
+      {pickTables && (
+        <>
+          <TablePicker
+            objects={objects.data}
+            loading={objects.isLoading}
+            selected={tables}
+            onChange={setTables}
+            tablesOnly
+            emptyHint="Pick at least one table, or untick to dump the whole database."
+            stats={stats}
+            statsLoading={statsQuery.isLoading}
+          />
+          <p className="muted hint">
+            A partial dump restores only the tables it contains — the file name says how many.
+            {tables.length > 0 && picked.bytes !== undefined && (
+              <>
+                {" "}Selected: {fmtRows(picked.rows, picked.approx)}{" "}
+                {picked.rows === 1 ? "row" : "rows"} · {fmtBytes(picked.bytes)}
+                {picked.approx && " (catalog estimate)"}.
+              </>
+            )}
+          </p>
+        </>
+      )}
+
       <p className="muted hint">Files are written to ~/.dbweb/backups. Restore replaces objects in the chosen database (pg_restore --clean, mongorestore --drop).</p>
 
       {list.data && list.data.jobs.length > 0 && (
@@ -107,8 +175,20 @@ export function BackupsModal({ connection, database, onClose }: Props) {
                 <strong>{f.file}</strong>
                 <span className="muted hint">
                   {fmtBytes(f.sizeBytes)} · {new Date(f.createdAt).toLocaleString()}
+                  {f.tables && f.tables.length > 0 ? ` · ${f.tables.length} table(s)` : ""}
                 </span>
                 <div className="grow" />
+                <a className="ghost tiny" href={api.downloadBackupUrl(f.file)} download title="Save a copy to your Downloads folder">
+                  ↓ Download
+                </a>
+                <button
+                  type="button"
+                  className="ghost tiny"
+                  title="Show the file in Finder"
+                  onClick={() => reveal.mutate(f.file)}
+                >
+                  ⌕ Finder
+                </button>
                 <button
                   type="button"
                   className="ghost tiny"
@@ -143,13 +223,3 @@ export function BackupsModal({ connection, database, onClose }: Props) {
   );
 }
 
-function fmtBytes(n: number): string {
-  const units = ["B", "KB", "MB", "GB"];
-  let i = 0;
-  let v = n;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i++;
-  }
-  return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
-}

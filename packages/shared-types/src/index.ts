@@ -76,6 +76,14 @@ export interface SchemaObjectDto {
   meta?: Record<string, unknown>;
 }
 
+/** Catalog-reported size of one table/collection. `exact: false` = estimate. */
+export interface ObjectStatDto {
+  name: string;
+  rows?: number;
+  bytes?: number;
+  exact?: boolean;
+}
+
 export interface QueryResultDto {
   fields: string[];
   rows: unknown[][];
@@ -156,6 +164,8 @@ export interface BackupFileDto {
   connectionName?: string;
   kind?: DbKind;
   database?: string;
+  /** Present when the dump covered only these tables, absent for a full one. */
+  tables?: string[];
 }
 
 export interface QueryHistoryEntry {

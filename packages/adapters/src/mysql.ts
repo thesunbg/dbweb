@@ -2,6 +2,7 @@ import mysql from "mysql2/promise";
 import type { ConnectionConfig } from "@dbweb/shared-types";
 import type {
   ColumnInfo,
+  ObjectStat,
   DbAdapter,
   DbStats,
   ExecuteOptions,
@@ -108,6 +109,32 @@ class MysqlAdapter implements DbAdapter {
         name: r.name as string,
         parent: database,
         kind: r.type === "VIEW" ? ("view" as const) : ("table" as const),
+      }));
+    });
+  }
+
+  /**
+   * `table_rows` is an InnoDB sampling estimate (it can be off by double digit
+   * percentages on a busy table); data_length + index_length is the on-disk
+   * footprint. Both come straight from the catalog — no COUNT(*) scans.
+   * Aliased to lowercase because information_schema answers in upper-case on
+   * MySQL 8 default builds.
+   */
+  async listObjectStats(database: string): Promise<ObjectStat[]> {
+    return this.withConn(async (c) => {
+      const [rows] = await c.query<Row[]>(
+        `SELECT table_name AS name,
+                table_rows AS row_estimate,
+                (COALESCE(data_length, 0) + COALESCE(index_length, 0)) AS bytes
+         FROM information_schema.tables
+         WHERE table_schema = ?`,
+        [database],
+      );
+      return rows.map((r) => ({
+        name: r.name as string,
+        rows: r.row_estimate == null ? undefined : Number(r.row_estimate),
+        bytes: r.bytes == null ? undefined : Number(r.bytes),
+        exact: false,
       }));
     });
   }

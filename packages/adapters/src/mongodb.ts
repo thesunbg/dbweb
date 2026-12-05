@@ -18,6 +18,7 @@ import type {
   DbAdapter,
   DbStats,
   ExecuteOptions,
+  ObjectStat,
   QueryResult,
   SchemaObject,
 } from "./types.js";
@@ -188,6 +189,42 @@ class MongoAdapter implements DbAdapter {
       parent: database,
       kind: c.type === "view" ? ("view" as const) : ("collection" as const),
     }));
+  }
+
+  /**
+   * Mongo has no database-wide stats view, so this is one $collStats per
+   * collection — a metadata read, not a scan, but still N round trips. Capped
+   * at 8 in flight so a 90-collection database doesn't open 90 sockets.
+   * `storageStats.size` is the uncompressed BSON total, which is the honest
+   * answer to "how big is the export", unlike the compressed storageSize.
+   * $collStats fails on views and on a collection dropped mid-walk; those are
+   * skipped rather than failing the whole listing.
+   */
+  async listObjectStats(database: string): Promise<ObjectStat[]> {
+    const db = await this.db(database);
+    const objects = await this.listObjects(database);
+    const out: ObjectStat[] = [];
+    const BATCH = 8;
+    for (let i = 0; i < objects.length; i += BATCH) {
+      const slice = objects.slice(i, i + BATCH);
+      const got = await Promise.all(
+        slice.map(async (o): Promise<ObjectStat | null> => {
+          try {
+            const res = (await db
+              .collection(o.name)
+              .aggregate([{ $collStats: { storageStats: {} } }])
+              .toArray()) as Array<{ storageStats?: { count?: number; size?: number } }>;
+            const st = res[0]?.storageStats;
+            if (!st) return null;
+            return { name: o.name, rows: st.count, bytes: st.size, exact: true };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      for (const g of got) if (g) out.push(g);
+    }
+    return out;
   }
 
   async describeObject(database: string, name: string): Promise<ColumnInfo[]> {

@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { ConnectionConfig } from "@dbweb/shared-types";
 import { api } from "../api.js";
+import { fmtBytes } from "../lib/format.js";
 import { ResultGrid } from "./ResultGrid.js";
 import { SERVER_INSIGHTS } from "../lib/insights.js";
 
@@ -167,14 +168,3 @@ function Card({ label, value, sub }: { label: string; value: string; sub?: strin
   );
 }
 
-function fmtBytes(n?: number): string {
-  if (n === undefined || n === null) return "—";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let i = 0;
-  let v = n;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i++;
-  }
-  return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${units[i]}`;
-}

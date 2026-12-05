@@ -759,3 +759,96 @@ th.rownum-col { z-index: 2; }
 .alert-item.unread { border-left: 3px solid var(--warn); }
 .alert-title { font-weight: 600; font-size: 12.5px; }
 .alert-msg { font-size: 12px; color: var(--text-2); }
+
+/* ---- Table picker (multi-table export, partial backups) ---- */
+.table-picker { display: flex; flex-direction: column; gap: 6px; }
+.table-picker-bar { width: 100%; }
+.table-picker-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  padding: 4px;
+}
+.table-picker label.table-picker-item {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12.5px;
+  min-width: 0;
+}
+.table-picker label.table-picker-item:hover { background: var(--panel); }
+.table-picker-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+/* Two fixed-width numeric columns so the figures line up down the list
+   instead of wandering with each table name's length. */
+.table-picker-stat {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.table-picker-rows { width: 62px; text-align: right; }
+.table-picker-bytes { width: 62px; text-align: right; }
+/* Column headers sit outside the scrolling list, so their padding has to
+   re-create the list's border + padding + the row's own padding by hand
+   (1 + 4 + 6) or the labels drift off the values underneath. */
+.table-picker-head {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 0 11px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.table-picker-head input[type="checkbox"] { visibility: hidden; }
+.table-picker-sort {
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  height: auto;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.table-picker-sort:hover { color: var(--text); }
+.table-picker-head .table-picker-sort.grow { text-align: left; }
+/* The memory warning earns colour: by the time it shows, the selection is
+   large enough that running the export anyway is a real mistake. */
+.warn-hint {
+  font-size: 11px;
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-radius: 6px;
+  padding: 6px 8px;
+  margin: 6px 0 0;
+}
+
+/* Export modal — file name + extension suffix. The suffix is static text
+   rather than part of the input: the extension follows the format and the
+   number of tables picked, so it is not the user's to type. */
+.save-as-row {
+  align-items: flex-end;
+}
+.save-ext {
+  padding: 0 2px 9px 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}

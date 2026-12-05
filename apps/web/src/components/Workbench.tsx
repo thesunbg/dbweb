@@ -15,6 +15,7 @@ import { ImportModal } from "./ImportModal.js";
 import { SnippetsModal } from "./SnippetsModal.js";
 import { SchedulesModal } from "./SchedulesModal.js";
 import { BackupsModal } from "./BackupsModal.js";
+import { ExportModal } from "./ExportModal.js";
 import { SchemaSearch } from "./SchemaSearch.js";
 import { CompareModal } from "./CompareModal.js";
 import { findParams, substituteParams } from "../lib/params.js";
@@ -86,7 +87,8 @@ type Modal =
   | { type: "import"; table?: string }
   | { type: "snippets" }
   | { type: "schedules"; statement?: string }
-  | { type: "backups" }
+  | { type: "export"; tables?: string[]; database?: string; selectAll?: boolean }
+  | { type: "backups"; database?: string }
   | { type: "search" }
   | { type: "compare" }
   | null;
@@ -471,6 +473,11 @@ export function Workbench({ connection, connections, onEditConnection, onOpenSet
       anchor.click();
       anchor.remove();
       toast.info(`Exporting ${a.table} as ${a.format.toUpperCase()}…`);
+    } else if (a.type === "export-bundle") {
+      // No table means the user asked for the whole database.
+      setModal({ type: "export", tables: a.table ? [a.table] : undefined, database: a.database, selectAll: !a.table });
+    } else if (a.type === "backup") {
+      setModal({ type: "backups", database: a.database });
     }
   };
 
@@ -556,7 +563,7 @@ export function Workbench({ connection, connections, onEditConnection, onOpenSet
             {treeCollapsed ? "›" : "‹"}
           </button>
           {!treeCollapsed && (
-            <DbTree connection={connection} database={database} setDatabase={setDatabase} onAction={onTreeAction} enabled={ping.isSuccess} />
+            <DbTree connection={connection} database={database} setDatabase={setDatabase} onAction={onTreeAction} enabled={ping.isSuccess} allowBackups={!!onEditConnection} />
           )}
         </aside>
         {!treeCollapsed && (
@@ -628,6 +635,7 @@ export function Workbench({ connection, connections, onEditConnection, onOpenSet
                 else if (v === "snippets") setModal({ type: "snippets" });
                 else if (v === "schedules") setModal({ type: "schedules", statement: active.kind === "query" ? active.statement : undefined });
                 else if (v === "backups") setModal({ type: "backups" });
+                else if (v === "export") setModal({ type: "export", tables: active.kind === "browse" ? [active.table] : undefined });
                 else if (v === "compare") setModal({ type: "compare" });
                 else if (v === "ai") setAiOpen((o) => { writePref("aiOpen", !o); return !o; });
               }}
@@ -637,6 +645,7 @@ export function Workbench({ connection, connections, onEditConnection, onOpenSet
               <option value="search">⌕ Find column / table (⌘⇧F)</option>
               <option value="er">⛁ ER diagram</option>
               <option value="import">↥ Import CSV / Excel</option>
+              <option value="export">↧ Export tables…</option>
               <option value="snippets">✂ Snippets</option>
               <option value="schedules">◷ Scheduled queries & alerts</option>
               {onEditConnection && <option value="backups">⛃ Backups</option>}
@@ -952,7 +961,18 @@ export function Workbench({ connection, connections, onEditConnection, onOpenSet
         />
       )}
       {modal?.type === "schedules" && <SchedulesModal connection={connection} database={database} initialStatement={modal.statement} onClose={() => setModal(null)} />}
-      {modal?.type === "backups" && <BackupsModal connection={connection} database={database} onClose={() => setModal(null)} />}
+      {modal?.type === "backups" && (
+        <BackupsModal connection={connection} database={modal.database ?? database} onClose={() => setModal(null)} />
+      )}
+      {modal?.type === "export" && (
+        <ExportModal
+          connection={connection}
+          database={modal.database ?? database}
+          initialTables={modal.tables}
+          selectAll={modal.selectAll}
+          onClose={() => setModal(null)}
+        />
+      )}
       {modal?.type === "compare" && <CompareModal connections={connections} initial={connection} initialDatabase={database} onClose={() => setModal(null)} />}
       {modal?.type === "search" && database && (
         <SchemaSearch

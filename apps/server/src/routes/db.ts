@@ -86,6 +86,23 @@ export async function dbRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  // Row counts / sizes for the export + backup pickers. Separate from
+  // /objects on purpose: the listing must paint immediately, and on Mongo
+  // this walks every collection. An adapter without it answers [].
+  app.get("/api/connections/:id/databases/:database/object-stats", async (req, reply) => {
+    const { id, database } = req.params as { id: string; database: string };
+    try {
+      const adapter = await getAdapter(id);
+      const items = adapter.listObjectStats ? await adapter.listObjectStats(database) : [];
+      return { ok: true, data: items };
+    } catch (err) {
+      return reply.code(400).send({
+        ok: false,
+        error: { code: "QUERY_FAILED", message: (err as Error).message },
+      });
+    }
+  });
+
   app.get("/api/connections/:id/databases/:database/objects/:name", async (req, reply) => {
     const { id, database, name } = req.params as { id: string; database: string; name: string };
     try {
