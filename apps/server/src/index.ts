@@ -68,6 +68,18 @@ async function main() {
   installIdleExit(app);
   startScheduler(app.log);
 
+  // Database drivers run promises we never get a handle on — ioredis issues
+  // its own AUTH/SELECT during connection setup, node-postgres its keepalive
+  // probes. Since Node 15 one of those rejecting with nobody to catch it
+  // terminates the process, which drops every *other* connection's in-flight
+  // work and any open transaction. For a local-first tool that trade is wrong:
+  // log it loudly and stay up. `uncaughtException` is deliberately left alone —
+  // that one really can leave corrupt state, and letting launchd restart is the
+  // safer answer there.
+  process.on("unhandledRejection", (reason) => {
+    app.log.error({ err: reason }, "unhandled promise rejection — server staying up");
+  });
+
   // launchctl bootout / Ctrl-C: hang up on remote DBs before exiting.
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
     process.once(signal, () => {

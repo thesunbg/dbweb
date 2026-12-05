@@ -20,6 +20,7 @@ import { registerAdapter } from "./registry.js";
 export class RedisAdapter implements DbAdapter {
   readonly kind: DbKind;
   private client: Redis | null = null;
+  private lastError: Error | null = null;
 
   constructor(private readonly config: ConnectionConfig, kind: DbKind = "redis") {
     this.kind = kind;
@@ -27,22 +28,34 @@ export class RedisAdapter implements DbAdapter {
 
   private getClient(): Redis {
     if (this.client) return this.client;
-    this.client = new Redis({
+    const client = new Redis({
       host: this.config.host,
       port: this.config.port,
       username: this.config.username || undefined,
       password: this.config.password || undefined,
-      db: this.config.database ? Number(this.config.database) : 0,
+      db: toSlot(this.config.database),
       lazyConnect: false,
       maxRetriesPerRequest: 1,
       enableReadyCheck: true,
     });
-    return this.client;
+    // ioredis emits connection-level failures as `error` events. `connect()`
+    // only listens while it waits for ready, so without a permanent listener
+    // every later retry error is an unowned event. Keep the last one for
+    // diagnostics and let ioredis stay quiet.
+    client.on("error", (err: Error) => {
+      this.lastError = err;
+    });
+    this.client = client;
+    return client;
   }
 
   async connect(): Promise<void> {
     const c = this.getClient();
     if (c.status === "ready") return;
+    // A client that already gave up will never emit `ready` *or* another
+    // `error`, so waiting on it would hang until the request times out.
+    // The permanent listener in getClient() kept the reason around.
+    if ((c.status === "end" || c.status === "close") && this.lastError) throw this.lastError;
     await new Promise<void>((resolve, reject) => {
       const onReady = () => {
         c.off("error", onErr);
@@ -96,7 +109,7 @@ export class RedisAdapter implements DbAdapter {
    */
   async listObjects(database: string): Promise<SchemaObject[]> {
     const c = this.getClient();
-    await c.select(Number(database));
+    await c.select(toSlot(database));
     const keys: SchemaObject[] = [];
     let cursor = "0";
     let scanned = 0;
@@ -115,7 +128,7 @@ export class RedisAdapter implements DbAdapter {
 
   async describeObject(database: string, name: string): Promise<ColumnInfo[]> {
     const c = this.getClient();
-    await c.select(Number(database));
+    await c.select(toSlot(database));
     const t = await c.type(name);
     const ttl = await c.ttl(name);
     return [
@@ -188,11 +201,28 @@ export class RedisAdapter implements DbAdapter {
   }
 
   async close(): Promise<void> {
+    this.lastError = null;
     if (!this.client) return;
     const c = this.client;
     this.client = null;
     await c.quit().catch(() => undefined);
   }
+}
+
+/**
+ * Redis databases are numbered slots, not names — but hosted providers often
+ * hand out a connection string with a namespace in the database position, and
+ * the connection form happily stores it. `Number("assets")` is NaN, and ioredis
+ * issues the resulting `SELECT NaN` itself during connection setup: the server
+ * answers "value is not an integer", and because that rejection belongs to no
+ * caller it used to terminate the whole process. Anything that is not a
+ * non-negative integer falls back to slot 0, which is where such providers put
+ * the keys anyway.
+ */
+function toSlot(database: string | null | undefined): number {
+  if (database == null || database === "") return 0;
+  const n = Number(database);
+  return Number.isInteger(n) && n >= 0 ? n : 0;
 }
 
 const BLOCKED_COMMANDS = new Set(["flushall", "flushdb", "shutdown", "config", "debug"]);
